@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_quark_ocp_mx_group_size,
     is_shared_expert_quant_fse_compatible,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
 from vllm.model_executor.models.qwen3_next import (
     _should_replicate_misaligned_shared_expert,
 )
@@ -2089,6 +2090,131 @@ def test_online_mxfp4_shared_expert_fse_compares_resolved_keys(
         assert reason is not None
         assert reason.startswith("shared expert (weight, activation) keys ")
         assert f"at {shared_prefix} do not match the routed expert keys" in reason
+
+
+@pytest.mark.parametrize(
+    ("ignore", "expected"),
+    [
+        ([], True),
+        (
+            ["*.shared_experts.gate_up_proj", "*.shared_experts.down_proj"],
+            True,
+        ),
+        (["*.shared_experts.down_proj"], False),
+        (["*.shared_experts.gate_proj"], False),
+        (["*.shared_experts.gate_up_proj"], False),
+    ],
+)
+def test_online_modelopt_mxfp8_shared_expert_fse_checks_stored_keys(
+    ignore: list[str], expected: bool
+) -> None:
+    """OnlineSharedExpertLoader reads only down_proj for the stored format, so
+    every projection and shard of an unexcluded fused projection must match."""
+    shared_prefix = "model.layers.0.mlp.shared_experts"
+    quant_config = ModelOptMxFp8Config.from_config(
+        {"quant_algo": "MXFP8", "ignore": ignore}
+    )
+    quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config,
+        "model.layers.0.mlp.experts",
+        shared_prefix,
+    )
+
+    assert compatible is expected
+    if expected:
+        assert reason is None
+    else:
+        assert reason is not None
+        assert reason.startswith("shared expert stored weight keys ")
+        assert f"at {shared_prefix} do not match" in reason
+
+
+@pytest.mark.parametrize(
+    ("exclude", "override_down_proj_to_mxfp8"),
+    [
+        (["model.layers.0.mlp.shared_expert.down_proj"], False),
+        ([], True),
+    ],
+)
+def test_online_quark_shared_expert_fse_rejects_mixed_stored_keys(
+    exclude: list[str], override_down_proj_to_mxfp8: bool
+) -> None:
+    shared_prefix = "model.layers.0.mlp.shared_expert"
+    layer_quant_config: dict[str, Any] = {}
+    if override_down_proj_to_mxfp8:
+        mxfp8_config = deepcopy(_QUARK_FSE_CONFIG["global_quant_config"])
+        mxfp8_config["weight"]["dtype"] = "fp8_e4m3"
+        mxfp8_config["input_tensors"]["dtype"] = "fp8_e4m3"
+        layer_quant_config[f"{shared_prefix}.down_proj"] = mxfp8_config
+    quant_config = QuarkConfig(
+        {
+            **_QUARK_FSE_CONFIG,
+            "exclude": exclude,
+            "layer_quant_config": layer_quant_config,
+        }
+    )
+    quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "model.layers.0.mlp.experts": "mxfp4",
+                f"{shared_prefix}.*": "mxfp4",
+            }
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config,
+        "model.layers.0.mlp.experts",
+        shared_prefix,
+    )
+
+    assert not compatible
+    assert reason is not None
+    assert reason.startswith("shared expert stored weight keys ")
+    assert f"at {shared_prefix} do not match" in reason
+
+
+@pytest.mark.parametrize(
+    "shared_target",
+    [
+        "mxfp4_hadamard32",
+        QuantSpec(weight=kMxfp4Static, hadamard_size=32),
+    ],
+)
+def test_online_shared_expert_fse_rejects_hadamard_target(
+    shared_target: str | QuantSpec,
+) -> None:
+    """FSE bypasses InputHadamardLinearMethod, so Hadamard targets must fall back."""
+    shared_prefix = "model.layers.0.mlp.shared_experts"
+    quant_config = ModelOptMxFp8Config.from_config({"quant_algo": "MXFP8"})
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "*.mlp.experts": "mxfp4",
+                "*.shared_experts.*": shared_target,
+            }
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config,
+        "model.layers.0.mlp.experts",
+        shared_prefix,
+    )
+
+    assert not compatible
+    assert reason == (
+        f"shared expert at {shared_prefix} requests online "
+        "Hadamard rotation, which FSE does not support"
+    )
 
 
 @pytest.mark.parametrize(

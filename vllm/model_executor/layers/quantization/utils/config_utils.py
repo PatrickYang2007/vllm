@@ -176,25 +176,32 @@ def is_shared_expert_quant_fse_compatible(
             f"{shared_expert_prefix}.{projection_name}"
             for projection_name in projection_names
         ]
-        is_online_quantized = any(
-            online_quant_config.resolve_quant_method_cls(layer_type, prefix) is not None
-            for layer_type, prefix in [
-                (RoutedExperts, expert_prefix),
-                *((LinearBase, prefix) for prefix in shared_prefixes),
-            ]
-        )
+        shared_targets = {
+            prefix: online_quant_config.resolve_quant_method_cls(LinearBase, prefix)
+            for prefix in shared_prefixes
+        }
+        is_online_quantized = online_quant_config.resolve_quant_method_cls(
+            RoutedExperts, expert_prefix
+        ) is not None or any(target is not None for target in shared_targets.values())
         if is_online_quantized:
-            # Only check that the routed and shared experts run with the same
-            # keys. Unsupported loading paths (e.g. the format the shared expert
-            # is stored in) raise NotImplementedError at weight loading.
+            if any(
+                target is not None and target[3].hadamard_size is not None
+                for target in shared_targets.values()
+            ):
+                return (
+                    False,
+                    (
+                        f"shared expert at {shared_expert_prefix} requests online "
+                        "Hadamard rotation, which FSE does not support"
+                    ),
+                )
+            is_dsv4_mega_moe = (
+                isinstance(quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config))
+                and quant_config.expert_dtype == "fp4"
+                and moe_backend == "aiter_mega_moe"
+            )
             try:
-                if (
-                    isinstance(
-                        quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config)
-                    )
-                    and quant_config.expert_dtype == "fp4"
-                    and moe_backend == "aiter_mega_moe"
-                ):
+                if is_dsv4_mega_moe:
                     routed_keys: tuple[QuantKey | None, QuantKey | None] = (
                         kMxfp4Static,
                         None,
@@ -223,6 +230,40 @@ def is_shared_expert_quant_fse_compatible(
                         f"{routed_keys}"
                     ),
                 )
+            if not is_dsv4_mega_moe:
+                # OnlineSharedExpertLoader inspects only down_proj for the stored
+                # format, so every projection (and shard of a fused projection that
+                # is not excluded directly) must share the same stored weight key.
+                try:
+                    shared_stored_keys: set[QuantKey | None] = set()
+                    for prefix in shared_prefixes:
+                        weight_key = get_checkpoint_quant_keys(
+                            quant_config, prefix, LinearBase
+                        )[0]
+                        shared_stored_keys.add(weight_key)
+                        if weight_key is None:
+                            continue
+                        base, _, proj_name = prefix.rpartition(".")
+                        for shard in quant_config.packed_modules_mapping.get(
+                            proj_name, ()
+                        ):
+                            if shard != proj_name:
+                                shared_stored_keys.add(
+                                    get_checkpoint_quant_keys(
+                                        quant_config, f"{base}.{shard}", LinearBase
+                                    )[0]
+                                )
+                except NotImplementedError as e:
+                    logger.warning_once(str(e))
+                    return False, str(e)
+                if len(shared_stored_keys) > 1:
+                    return (
+                        False,
+                        (
+                            f"shared expert stored weight keys {shared_stored_keys} "
+                            f"at {shared_expert_prefix} do not match"
+                        ),
+                    )
             return True, None
 
     if moe_backend == "aiter_mega_moe":
