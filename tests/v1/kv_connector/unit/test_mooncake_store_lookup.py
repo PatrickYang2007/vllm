@@ -55,9 +55,7 @@ def lookup_service(
         try:
             yield client, peer
         finally:
-            client.executor.shutdown(wait=True, cancel_futures=True)
             client.close()
-            client.ctx.term()
             peer.close(linger=0)
             context.term()
 
@@ -246,3 +244,71 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+def test_close_waits_for_inflight_reset_before_closing_socket(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    """`close()` must drain an in-flight RPC before closing the REQ socket."""
+    client, peer = lookup_service
+    request_received = threading.Event()
+    release_reply = threading.Event()
+    closed = threading.Event()
+    reset_results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            frames = peer.recv_multipart()
+            assert frames == [worker.RESET_MSG]
+            request_received.set()
+            assert release_reply.wait(5)
+            peer.send(worker.RESP_OK)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_reset() -> None:
+        try:
+            reset_results.append(client.reset())
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_close() -> None:
+        try:
+            client.close()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            closed.set()
+
+    server = threading.Thread(target=serve)
+    reset_thread = threading.Thread(target=run_reset)
+    close_thread = threading.Thread(target=run_close)
+    server.start()
+    try:
+        reset_thread.start()
+        assert request_received.wait(5)
+        close_thread.start()
+        # The worker is blocked in `socket.poll()` for RESET_TIMEOUT_S; closing
+        # must wait rather than tearing down the REQ socket concurrently.
+        assert not closed.wait(0.2), (
+            "close() returned while reset() was still using the ZMQ socket"
+        )
+        release_reply.set()
+        assert closed.wait(5)
+        reset_thread.join(5)
+        close_thread.join(5)
+        server.join(5)
+    finally:
+        release_reply.set()
+        reset_thread.join(5)
+        close_thread.join(5)
+        server.join(5)
+
+    assert not reset_thread.is_alive()
+    assert not close_thread.is_alive()
+    assert not server.is_alive()
+    assert not errors
+    assert reset_results == [True]
+    assert client.socket.closed
+    assert client.ctx.closed
