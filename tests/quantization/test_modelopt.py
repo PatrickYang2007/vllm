@@ -491,6 +491,64 @@ def test_modelopt_int8_pb_wo_experts_share_algo_and_group_size(projections):
         )
 
 
+@pytest.mark.parametrize(
+    "sibling_key",
+    [
+        "model.layers.0.mlp.shared_expert.down_proj",
+        "model.layers.0.mlp.shared_experts.gate_proj",
+        "model.layers.0.mlp.gate",
+    ],
+)
+def test_modelopt_unlisted_experts_ignore_mlp_siblings(sibling_key):
+    """Unlisted routed experts must stay unquantized rather than inheriting a
+    sibling module's format from the parent `mlp.` prefix."""
+    config = _mixed_precision_config({sibling_key: {"quant_algo": "NVFP4"}})
+    assert config._resolve_quant_algo("model.layers.0.mlp.experts") is None
+
+
+@pytest.mark.parametrize(
+    ("quantized_layers", "expected"),
+    [
+        (
+            {
+                "model.layers.0.moe.gate_proj": {"quant_algo": "NVFP4"},
+                "model.layers.0.moe.up_proj": {"quant_algo": "NVFP4"},
+            },
+            "NVFP4",
+        ),
+        (
+            {
+                "model.layers.0.mlp.experts.0.gate_proj": {"quant_algo": "MXFP8"},
+                "model.layers.0.mlp.experts.0.down_proj": {"quant_algo": "NVFP4"},
+            },
+            ValueError,
+        ),
+        (
+            {
+                "model.layers.0.moe.gate_proj": {"quant_algo": "MXFP8"},
+                "model.layers.0.moe.down_proj": {"quant_algo": "NVFP4"},
+            },
+            ValueError,
+        ),
+    ],
+    ids=["matching_parent_projs", "mixed_child_projs", "mixed_parent_projs"],
+)
+def test_modelopt_routed_experts_reject_mixed_quant_algo(quantized_layers, expected):
+    """RoutedExperts prefix lookup must require one `quant_algo` across matched
+    expert entries instead of returning the first dict entry."""
+    config = _mixed_precision_config(quantized_layers)
+    prefix = (
+        "model.layers.0.moe.experts"
+        if any(".moe." in key for key in quantized_layers)
+        else "model.layers.0.mlp.experts"
+    )
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Mixed quant_algo"):
+            config._resolve_quant_algo(prefix)
+    else:
+        assert config._resolve_quant_algo(prefix) == expected
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["whole_model", "per_layer"])
 def test_modelopt_int8_pb_wo_requires_group_size(mixed):
     """An INT8_PB_WO layer without a group_size must fail rather than load

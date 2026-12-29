@@ -2352,6 +2352,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             v = info.get(field)
             return v.upper() if isinstance(v, str) else v
 
+        def unique_value(values: set[Any]) -> Any:
+            if len(values) == 1:
+                return values.pop()
+            raise ValueError(
+                f"Mixed {field} within {prefix}: {sorted(values, key=str)}. "
+                "All child entries must use the same quantization."
+            )
+
         # 1. Direct lookup
         for candidate in self._quantized_layer_prefix_candidates(prefix):
             if candidate in self.quantized_layers:
@@ -2376,19 +2384,39 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 )
 
         # 3. Prefix-based lookup (for RoutedExperts / parent modules)
-        for candidate in self._quantized_layer_prefix_candidates(prefix):
+        candidates = self._quantized_layer_prefix_candidates(prefix)
+        for candidate in candidates:
             prefix_dot = candidate + "."
-            for key, info in self.quantized_layers.items():
-                if key.startswith(prefix_dot):
-                    return value(info)
+            matched = {
+                value(info)
+                for key, info in self.quantized_layers.items()
+                if key.startswith(prefix_dot)
+            }
+            if matched:
+                return unique_value(matched)
 
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
-        if prefix.endswith(".experts"):
-            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
-            for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
-                    return value(info)
+        routed_expert_projs = (
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+            "gate_up_proj",
+            "w1",
+            "w2",
+            "w3",
+        )
+        for candidate in candidates:
+            if candidate.endswith(".experts"):
+                parent_dot = candidate.rsplit(".experts", 1)[0] + "."
+                matched = {
+                    value(info)
+                    for key, info in self.quantized_layers.items()
+                    if key.startswith(parent_dot)
+                    and key[len(parent_dot) :] in routed_expert_projs
+                }
+                if matched:
+                    return unique_value(matched)
 
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
