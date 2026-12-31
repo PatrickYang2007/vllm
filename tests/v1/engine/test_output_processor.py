@@ -43,6 +43,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.engine.output_processor import (
+    STREAM_FINISHED,
     OutputProcessor,
     RequestOutputCollector,
     RequestState,
@@ -1790,6 +1791,92 @@ async def test_streaming_input_collector_preserves_chunk_boundary():
     assert collector.output is None
     assert not collector._backlog
     assert not collector.ready.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued", "late_finished"),
+    [
+        pytest.param(
+            [_make_boundary_output(0, "stop")],
+            STREAM_FINISHED,
+            id="boundary-then-stream-finished",
+        ),
+        pytest.param(
+            [_make_boundary_output(0, "stop"), _make_boundary_output(1, None)],
+            _make_boundary_output(2, "stop", finished=True),
+            id="non-boundary-backlog-then-finished",
+        ),
+        pytest.param(
+            [_make_boundary_output(0, "stop"), _make_boundary_output(1, "stop")],
+            STREAM_FINISHED,
+            id="boundary-backlog-then-stream-finished",
+        ),
+    ],
+)
+async def test_streaming_input_collector_finished_after_error_does_not_hide_error(
+    queued: list[RequestOutput], late_finished: RequestOutput
+):
+    """A finished=True output arriving after an error while a chunk boundary or
+    backlog entry is queued must not be delivered or merged into the backlog,
+    otherwise the consumer sees finished=True and exits without raising."""
+    collector = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id="my-request-id-int"
+    )
+    for item in queued:
+        collector.put(item)
+    collector.put(RuntimeError("stream failed"))
+    collector.put(late_finished)
+
+    for expected in queued:
+        delivered = await collector.get()
+        assert isinstance(delivered, RequestOutput)
+        assert not delivered.finished
+        assert delivered.outputs[0].token_ids == expected.outputs[0].token_ids
+        assert delivered.outputs[0].finish_reason == expected.outputs[0].finish_reason
+
+    with pytest.raises(RuntimeError, match="stream failed"):
+        await collector.get()
+    assert not collector._backlog
+    assert not collector.ready.is_set()
+
+
+@pytest.mark.asyncio
+async def test_streaming_input_error_after_chunk_boundary_survives_stream_finished():
+    """Through OutputProcessor, an error queued while a completed chunk boundary
+    is still unread must not be hidden when STREAM_FINISHED is subsequently
+    enqueued."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id="stream-req"
+    )
+    processor.add_request(
+        _make_streaming_input_request("stream-req", [1, 2, 3]), None, queue=queue
+    )
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="stream-req",
+                new_token_ids=[4],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+
+    queue.put(RuntimeError("chunk 2 failed"))
+    final_req = _make_streaming_input_request("stream-req", [0])
+    final_req.resumable = False
+    processor.add_request(final_req, None, queue=queue)
+
+    boundary = await queue.get()
+    assert isinstance(boundary, RequestOutput)
+    assert not boundary.finished
+    assert boundary.outputs[0].token_ids == [4]
+    assert boundary.outputs[0].finish_reason == "stop"
+
+    with pytest.raises(RuntimeError, match="chunk 2 failed"):
+        await queue.get()
+    assert not queue.ready.is_set()
 
 
 def _make_streaming_input_request(

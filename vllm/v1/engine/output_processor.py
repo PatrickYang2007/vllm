@@ -141,15 +141,18 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         self._backlog: deque[RequestOutput] = deque()
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
-        if not isinstance(output, Exception) and (
-            self._backlog or _is_chunk_boundary(self.output)
-        ):
-            assert isinstance(output, RequestOutput)
-            if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
-                self._backlog[-1].add(output, aggregate=self.aggregate)
-            else:
-                self._backlog.append(output)
-            return
+        if not isinstance(output, Exception):
+            if self.error is not None and output.finished:
+                # Mirror RequestOutputCollector.put(): delivering a finished
+                # output after an error would end the request without raising.
+                return
+            if self._backlog or _is_chunk_boundary(self.output):
+                assert isinstance(output, RequestOutput)
+                if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
+                    self._backlog[-1].add(output, aggregate=self.aggregate)
+                else:
+                    self._backlog.append(output)
+                return
         super().put(output)
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
