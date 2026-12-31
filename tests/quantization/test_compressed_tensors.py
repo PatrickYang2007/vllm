@@ -534,6 +534,59 @@ def test_compressed_tensors_kv_scales_fnuz_doubling(
     assert layer._q_scale_float == pytest.approx(q_expected)
 
 
+@pytest.mark.parametrize("strategy", ["tensor", "attn_head"])
+def test_compressed_tensors_kv_scales_weight_cache_reload(strategy):
+    """Pre-processed reloads reduce per-head KV scales via max as scalar CPU copies."""
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.utils import weights_already_processed
+
+    scheme = {"type": "float", "num_bits": 8, "strategy": strategy, "symmetric": True}
+    method = CompressedTensorsKVCacheMethod(
+        CompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="float-quantized",
+            kv_cache_scheme=scheme,
+        )
+    )
+
+    def _make_model():
+        model = torch.nn.Module()
+        model.attn = torch.nn.Module()
+        set_default_quant_scales(model.attn, register_buffer=True)
+        model.attn.kv_cache_dtype = "fp8"
+        model.attn.num_kv_heads = 4
+        method.create_weights(model.attn)
+        return model
+
+    src = _make_model()
+    k_vals = [0.1, 0.4, 0.2, 0.3]
+    v_vals = [0.5, 0.2, 0.7, 0.1]
+    n = src.attn.k_scale.numel()
+    src.attn.k_scale.data.copy_(torch.tensor(k_vals[:n]))
+    src.attn.v_scale.data.copy_(torch.tensor(v_vals[:n]))
+    src.attn.q_scale.data.copy_(torch.tensor(k_vals[:n]))
+    method.process_weights_after_loading(src.attn)
+
+    dst = _make_model()
+    params = dict(src.named_parameters())
+    tensors = params | dict(src.named_buffers())
+    manifest = {"tensors": {k: {"is_param": k in params} for k in tensors}}
+    _register_processed_tensors(dst, tensors, manifest, {})
+    with weights_already_processed():
+        method.process_weights_after_loading(dst.attn)
+
+    assert dst.attn._k_scale_float == pytest.approx(src.attn._k_scale_float)
+    assert dst.attn._v_scale_float == pytest.approx(src.attn._v_scale_float)
+    assert dst.attn._q_scale_float == pytest.approx(src.attn._q_scale_float)
+    assert dst.attn._k_scale_cpu.shape == ()
+    assert dst.attn._v_scale_cpu.shape == ()
+    assert dst.attn._k_scale_cpu.dtype == torch.float32
+    assert dst.attn._v_scale_cpu.dtype == torch.float32
+    assert dst.attn._k_scale_cpu.item() == pytest.approx(src.attn._k_scale_float)
+    assert dst.attn._v_scale_cpu.item() == pytest.approx(src.attn._v_scale_float)
+
+
 @pytest.mark.parametrize(
     "args",
     [
