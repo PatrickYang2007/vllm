@@ -215,3 +215,22 @@ def test_minicpmo5_5_4x_resize_uses_four_patch_alignment():
     for mode in ("4x", "16x"):
         out = processor([image], downsample_mode=mode, return_tensors="pt")
         assert out["target_sizes"].tolist() == [[16, 64]]
+
+
+@pytest.mark.parametrize("allow_missing", [False, True])
+def test_minicpmo_data_parser_propagates_allow_missing_mm_embeddings(allow_missing):
+    """MiniCPMO must forward allow_missing_mm_embeddings for EC consumers."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.minicpmo import MiniCPMOProcessingInfo
+
+    info = object.__new__(MiniCPMOProcessingInfo)
+    info.ctx = SimpleNamespace(
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=allow_missing)
+        )
+    )
+    info.get_default_audio_sampling_rate = lambda: 16000
+    info._get_expected_hidden_size = lambda: 64
+    parser = info.get_data_parser()
+    assert parser.allow_missing_mm_embeddings is allow_missing

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Generator
@@ -37,7 +38,7 @@ from vllm.multimodal.media.base import MediaDecodedBudget
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
-from vllm.utils.collection_utils import is_list_of, is_list_of_numbers
+from vllm.utils.collection_utils import is_list_of
 from vllm.utils.import_utils import LazyLoader
 
 from ...connections import MediaRequestDownloadBudget
@@ -195,12 +196,33 @@ def _merge_embeds(
     return data_merged
 
 
+def _metadata_array_info(value: list) -> tuple[bool, bool]:
+    has_float = False
+    stack: list[tuple[list, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > 8:
+            return False, False
+        for item in current:
+            if type(item) is int:
+                continue
+            if type(item) is float and math.isfinite(item):
+                has_float = True
+                continue
+            if type(item) is list:
+                stack.append((item, depth + 1))
+                continue
+            return False, False
+    return True, has_float
+
+
 def _parse_metadata_array(key: str, value: list, metadata_fields: set[str]):
     if key not in metadata_fields:
         raise VLLMValidationError(f"JSON arrays are only supported for metadata: {key}")
-    if not is_list_of_numbers(value):
+    is_valid, has_float = _metadata_array_info(value)
+    if not is_valid:
         raise VLLMValidationError(f"Metadata {key} must be a finite numeric array.")
-    dtype = torch.float64 if any(isinstance(v, float) for v in value) else torch.int64
+    dtype = torch.float64 if has_float else torch.int64
     try:
         return torch.tensor(value, dtype=dtype)
     except (ValueError, TypeError, OverflowError, RuntimeError) as error:

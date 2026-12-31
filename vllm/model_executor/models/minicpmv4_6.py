@@ -618,7 +618,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor[_I]):
                 image_sizes_elem = video_item.get("video_image_sizes")
                 if image_sizes_elem is not None and image_sizes_elem.data is not None:
                     # image_sizes_elem.data: (num_frames, 2) – each row is [W, H]
-                    image_sizes = image_sizes_elem.data
+                    image_sizes = torch.atleast_2d(image_sizes_elem.data)
                     num_frames = image_sizes.shape[0]
                     frame_size = ImageSize(
                         width=int(image_sizes[0, 0].item()),

@@ -189,3 +189,60 @@ class TestPerItemMergerFlags:
 
         # The common case still makes a single encoder call.
         assert calls == ["16x"]
+
+
+@pytest.mark.parametrize(
+    "image_sizes,expected_frames",
+    [
+        (torch.tensor([640, 480]), 1),
+        (torch.tensor([[640, 480], [640, 480]]), 2),
+    ],
+)
+def test_get_prompt_updates_accepts_1d_and_2d_video_image_sizes(
+    image_sizes, expected_frames
+):
+    """A 1-frame video unwrapped to 1D still resolves frame size and count."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6MultiModalProcessor
+    from vllm.multimodal.parse import MultiModalDataItems
+
+    seen = []
+
+    class FakeTokenizer:
+        image_token = "<|image_pad|>"
+        video_token = "<|video_pad|>"
+
+        def get_vocab(self):
+            return {"<|image_pad|>": 1, "<|video_pad|>": 2}
+
+        def encode(self, text, truncation=None, add_special_tokens=False):
+            return [1] if "image" in text else [2]
+
+        def decode(self, ids):
+            return "<|image_pad|>" if ids == [1] else "<|video_pad|>"
+
+    proc = object.__new__(MiniCPMV4_6MultiModalProcessor)
+    proc.info = SimpleNamespace(
+        image_pattern="<|image_pad|>",
+        video_pattern="<|video_pad|>",
+        get_tokenizer=lambda: FakeTokenizer(),
+    )
+    proc._resolve_downsample_mode = lambda kwargs, modality="image": "16x"
+    proc._resolve_max_slice_nums = lambda kwargs, modality="image": None
+
+    def record_video_prompt(
+        frame_size, num_frames, downsample_mode=None, video_idx=0, max_slice_nums=None
+    ):
+        seen.append((frame_size.width, frame_size.height, num_frames))
+        return "<|video_pad|>"
+
+    proc.get_video_prompt_texts = record_video_prompt
+    updates = proc._get_prompt_updates(
+        MultiModalDataItems({}),
+        {},
+        {"video": [{"video_image_sizes": SimpleNamespace(data=image_sizes)}]},
+    )
+    video_update = next(u for u in updates if u.modality == "video")
+    video_update.replacement(0)
+    assert seen == [(640, 480, expected_frames)]

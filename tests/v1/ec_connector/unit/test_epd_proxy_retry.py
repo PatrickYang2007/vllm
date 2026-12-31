@@ -731,6 +731,26 @@ def _vid(url: str) -> dict[str, Any]:
     return {"type": "video_url", "video_url": {"url": url}}
 
 
+def test_rewrite_preserves_multirow_video_metadata(proxy):
+    """Per-frame video metadata keeps its 2D shape across proxy rewrites."""
+    frame_sizes = [[640, 480], [640, 480], [640, 480], [640, 480]]
+    body = {"messages": [{"role": "user", "content": [_vid("clip")]}]}
+    meta = {
+        0: [
+            {
+                "metadata": {"video_image_sizes": frame_sizes},
+                "modality": "video",
+                "mm_hash": "h0",
+                "transfer_id": None,
+            }
+        ]
+    }
+    rewritten = proxy.rewrite_for_decode(body, meta)
+    assert rewritten["messages"][0]["content"][0]["video_embeds"] == {
+        "video_image_sizes": frame_sizes
+    }
+
+
 def _img(url: str) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": url}}
 
