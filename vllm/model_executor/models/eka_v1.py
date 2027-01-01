@@ -137,6 +137,7 @@ class EkaV1MambaDecoderLayer(nn.Module):
             head_dim=config.mamba_head_dim,
             rms_norm_eps=MAMBA_GATED_NORM_EPS,
             activation="silu",
+            time_step_limit=getattr(config, "time_step_limit", None),
             model_config=vllm_config.model_config,
             cache_config=vllm_config.cache_config,
             quant_config=vllm_config.quant_config,

@@ -404,6 +404,7 @@ class NemotronHMambaDecoderLayer(nn.Module):
             head_dim=config.mamba_head_dim,
             rms_norm_eps=config.layer_norm_epsilon,
             activation=config.mamba_hidden_act,
+            time_step_limit=getattr(config, "time_step_limit", None),
             model_config=model_config,
             cache_config=cache_config,
             quant_config=quant_config,
